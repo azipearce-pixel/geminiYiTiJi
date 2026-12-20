@@ -86,7 +86,7 @@ def _normalize_cookie_data(raw: str) -> dict[str, Any]:
     # Preserve first occurrence only; later duplicate cookie names can be stale.
     deduped: dict[str, str] = {}
     for item in normalized:
-        deduped[item["name"]] = item["value"]
+        deduped.setdefault(item["name"], item["value"])
     return {"cookies": [{"name": k, "value": v} for k, v in deduped.items()]}
 
 
@@ -105,7 +105,8 @@ def import_render_cookie(account_store: Any) -> None:
     # Backward compatibility: the original single-cookie setting remains valid.
     legacy = _read_value_or_file("AISTUDIO_COOKIE", "AISTUDIO_COOKIE_FILE")
     if legacy:
-        configured.append(("render_env_cookie", "Render Secret Cookie", legacy))
+        legacy_name = (os.getenv("AISTUDIO_COOKIE_NAME") or "Render Secret Cookie").strip()
+        configured.append(("render_env_cookie", legacy_name or "Render Secret Cookie", legacy))
 
     # Numbered Secret Files become independent accounts in the existing store.
     for index in range(1, 11):

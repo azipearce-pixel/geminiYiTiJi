@@ -16,7 +16,7 @@ if [ ! -f "${SCRIPT_DIR}/go.mod" ] && [ -f "${PWD}/waa-signer/go.mod" ]; then
 fi
 cd "$SCRIPT_DIR"
 
-SM_VERSION="v152.0.4-aistudio2api.1"
+SM_VERSION="v159.0-aistudio2api.4"
 ZIG_FALLBACK_VERSION="0.17.1"
 MIN_GO_MINOR_TOOLCHAIN=21
 
@@ -61,6 +61,46 @@ done
 log()  { printf '[waa-signer] %s\n' "$*" >&2; }
 warn() { printf '[waa-signer][警告] %s\n' "$*" >&2; }
 die()  { printf '[waa-signer][错误] %s\n' "$*" >&2; exit 1; }
+
+load_deps_env() {
+  local env_file="${SCRIPT_DIR}/deps.env"
+  [ -f "$env_file" ] || return 0
+  local line key val
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%$'\r'}"
+    line="${line#"${line%%[![:space:]]*}"}"
+    case "$line" in
+      ''|\#*) continue ;;
+      *=*) ;;
+      *) continue ;;
+    esac
+    key="${line%%=*}"
+    val="${line#*=}"
+    key="$(printf '%s' "$key" | tr -d '[:space:]')"
+    val="$(printf '%s' "$val" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+    if [ "${#val}" -ge 2 ]; then
+      case "$val" in
+        \"*\") val="${val#\"}"; val="${val%\"}" ;;
+        \'*\') val="${val#\'}"; val="${val%\'}" ;;
+      esac
+    fi
+    case "$key" in
+      SM_VERSION)
+        [ -n "$val" ] && SM_VERSION="$val"
+        ;;
+      ZIG_FALLBACK_VERSION)
+        [ -n "$val" ] && ZIG_FALLBACK_VERSION="$val"
+        ;;
+      SM_SHA256_*|ZIG_SHA256_*)
+        if [[ "$key" =~ ^[A-Z0-9_]+$ ]]; then
+          printf -v "$key" '%s' "$val"
+        fi
+        ;;
+    esac
+  done < "$env_file"
+}
+
+load_deps_env
 
 is_termux() {
   [ -n "${PREFIX:-}" ] && [[ "$PREFIX" == *"/com.termux"* ]] && return 0
@@ -191,9 +231,59 @@ verify_tar_xz() {
   return 0
 }
 
+sha256_file() {
+  local f="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$f" | awk '{print $1}'
+    return
+  fi
+  if command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$f" | awk '{print $1}'
+    return
+  fi
+  if command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 -r "$f" | awk '{print $1}'
+    return
+  fi
+  return 1
+}
+
+verify_optional_sha256() {
+  local f="$1"
+  local expected="$2"
+  local label="${3:-$f}"
+  expected="$(printf '%s' "$expected" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+  [ -z "$expected" ] && return 0
+  local actual
+  if ! actual="$(sha256_file "$f")"; then
+    warn "已配置 SHA-256 (${label}) 但系统缺少 sha256sum/shasum/openssl，拒绝跳过校验"
+    return 1
+  fi
+  actual="$(printf '%s' "$actual" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+  if [ "$actual" != "$expected" ]; then
+    warn "SHA-256 校验失败 (${label}): 期望 ${expected}, 实际 ${actual}"
+    return 1
+  fi
+  log "SHA-256 校验通过: ${label}"
+  return 0
+}
+
 # --- Host & Target Detection ---
 HOST_ARCH="$(uname -m)"
 HOST_OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
+
+if is_termux; then
+  case "$SCRIPT_DIR" in
+    /sdcard/*|/storage/*|/mnt/sdcard/*)
+      warn "检测到项目位于 Android 共享存储 (${SCRIPT_DIR})，该分区通常为 noexec，建议移至 Termux 主目录 (~) 下运行。"
+      ;;
+  esac
+  USER_BITS="$(getconf LONG_BIT 2>/dev/null || true)"
+  DPKG_ARCH="$(dpkg --print-architecture 2>/dev/null || true)"
+  if [ "$USER_BITS" = "32" ] || [ "$DPKG_ARCH" = "arm" ] || [ "$DPKG_ARCH" = "i686" ]; then
+    die "检测到 32 位 Termux 用户态 (dpkg=${DPKG_ARCH:-unknown}, LONG_BIT=${USER_BITS:-unknown})。SpiderMonkey 159 仅支持 64 位 arm64-v8a，请从 F-Droid 或 GitHub Releases 安装 64 位 arm64-v8a 版 Termux。"
+  fi
+fi
 
 case "$HOST_ARCH" in
   x86_64|amd64)
@@ -205,7 +295,7 @@ case "$HOST_ARCH" in
     HOST_ZIG_ARCH="aarch64"
     ;;
   *)
-    die "不支持的 CPU 架构: $HOST_ARCH"
+    die "不支持的 CPU 架构: $HOST_ARCH (仅支持 x86_64 与 arm64/aarch64)"
     ;;
 esac
 
@@ -392,12 +482,14 @@ install_portable_zig() {
     "https://ziglang.org/download/${ZIG_FALLBACK_VERSION}/${tar_name}"
     "https://ghproxy.net/https://ziglang.org/download/${ZIG_FALLBACK_VERSION}/${tar_name}"
   )
+  local zig_sha_key="ZIG_SHA256_LINUX_$(printf '%s' "$HOST_ZIG_ARCH" | tr '[:lower:]-' '[:upper:]_')"
+  local zig_expected_sha="${!zig_sha_key:-}"
   local ok=0
   local u
   for u in "${dl_urls[@]}"; do
     log "正在下载免配置静态编译器 Zig ${ZIG_FALLBACK_VERSION}: $u"
     rm -f "$tmp_tar"
-    if curl_fetch "$u" "$tmp_tar" && verify_tar_xz "$tmp_tar" 15000000; then
+    if curl_fetch "$u" "$tmp_tar" && verify_tar_xz "$tmp_tar" 15000000 && verify_optional_sha256 "$tmp_tar" "$zig_expected_sha" "$tar_name"; then
       ok=1
       break
     fi
@@ -471,6 +563,10 @@ setup_compiler() {
     return
   fi
 
+  if is_termux; then
+    die "Termux 环境必须使用 zig (aarch64-linux-musl) 进行静态链接，不可回退 Bionic clang。请执行 pkg update && pkg install -y zig 后重试。"
+  fi
+
   if command -v clang >/dev/null 2>&1; then
     warn "未检测到 zig，回退使用 clang (若缺少 libc++/libstdc++ 静态库可能会链接失败)"
     CC_CMD="clang"
@@ -494,25 +590,26 @@ setup_compiler() {
 ensure_spidermonkey_deps() {
   SM_ARCH="${OS_PREFIX}-${GO_ARCH}"
   DEPS_DIR="${SCRIPT_DIR}/.deps/spidermonkey/${SM_ARCH}"
+  local ver_file="${DEPS_DIR}/.sm_version"
   if [ "$FORCE_DEPS" -eq 1 ]; then
     rm -rf "$DEPS_DIR"
-  fi
-  if [ -f "${DEPS_DIR}/lib/libjs_static.a" ] && [ -f "${DEPS_DIR}/include/jsapi.h" ]; then
-    log "SpiderMonkey 静态库已就绪: ${DEPS_DIR}"
+  elif [ -f "${DEPS_DIR}/lib/libjs_static.a" ] && [ -f "${DEPS_DIR}/include/jsapi.h" ] && [ "$(cat "$ver_file" 2>/dev/null || true)" = "$SM_VERSION" ]; then
+    log "SpiderMonkey 静态库已就绪 (${SM_VERSION}): ${DEPS_DIR}"
     return
   fi
-
   rm -rf "$DEPS_DIR"
   mkdir -p "$DEPS_DIR" "${SCRIPT_DIR}/.deps"
 
   local tarball="spidermonkey-${SM_VERSION}-${SM_ARCH}.tar.gz"
   local official_url="https://github.com/Mag1cFall/firefox/releases/download/${SM_VERSION}/${tarball}"
   local temp_tar="${SCRIPT_DIR}/.deps/${tarball}"
+  local sm_sha_key="SM_SHA256_$(printf '%s' "$SM_ARCH" | tr '[:lower:]-' '[:upper:]_')"
+  local sm_expected_sha="${!sm_sha_key:-}"
 
   local has_local=0
   local candidate
   for candidate in "$temp_tar" "${SCRIPT_DIR}/${tarball}" "${HOME}/Downloads/${tarball}"; do
-    if verify_tar_gz "$candidate" 10000000; then
+    if verify_tar_gz "$candidate" 10000000 && verify_optional_sha256 "$candidate" "$sm_expected_sha" "$tarball"; then
       log "检测到有效本地 SpiderMonkey 依赖包: ${candidate}"
       if [ "$candidate" != "$temp_tar" ]; then
         cp -f "$candidate" "$temp_tar"
@@ -537,7 +634,7 @@ ensure_spidermonkey_deps() {
     for url in "${download_urls[@]}"; do
       log "正在下载 SpiderMonkey 静态依赖库: ${url}"
       rm -f "$temp_tar"
-      if curl_fetch "$url" "$temp_tar" && verify_tar_gz "$temp_tar" 10000000; then
+      if curl_fetch "$url" "$temp_tar" && verify_tar_gz "$temp_tar" 10000000 && verify_optional_sha256 "$temp_tar" "$sm_expected_sha" "$tarball"; then
         dl_ok=1
         break
       fi
@@ -547,7 +644,7 @@ ensure_spidermonkey_deps() {
       echo "" >&2
       echo "==================================================================" >&2
       echo "错误: 下载 SpiderMonkey 依赖包失败。请尝试:" >&2
-      echo "  1) 设置代理重试: bash install.sh --proxy http://127.0.0.1:7890" >&2
+      echo "  1) 设置代理重试: bash build.sh --proxy http://127.0.0.1:7890" >&2
       echo "  2) 或用浏览器手动下载下方文件并放入 ${SCRIPT_DIR}/.deps/ 目录:" >&2
       echo "     ${official_url}" >&2
       echo "==================================================================" >&2
@@ -558,7 +655,7 @@ ensure_spidermonkey_deps() {
   local extract_tmp="${DEPS_DIR}.extracting"
   rm -rf "$extract_tmp"
   mkdir -p "$extract_tmp"
-  tar --no-same-owner -xzf "$temp_tar" -C "$extract_tmp"
+  tar -xzf "$temp_tar" -C "$extract_tmp"
   rm -f "$temp_tar"
 
   if [ ! -f "${extract_tmp}/lib/libjs_static.a" ] || [ ! -f "${extract_tmp}/include/jsapi.h" ]; then
@@ -567,7 +664,7 @@ ensure_spidermonkey_deps() {
   fi
   rm -rf "$DEPS_DIR"
   mv "$extract_tmp" "$DEPS_DIR"
-
+  printf '%s' "$SM_VERSION" > "$ver_file"
   if [ "$TARGET_GOOS" = "windows" ] && command -v zig >/dev/null 2>&1 && [ -f "${DEPS_DIR}/lib/libjsrust.a" ]; then
     zig ar d "${DEPS_DIR}/lib/libjsrust.a" "compiler_builtins-37a08fb9d355cb46.compiler_builtins.7e37c3da72dd266-cgu.150.rcgu.o" 2>/dev/null || true
   fi
@@ -605,8 +702,9 @@ chmod +x "bin/${BIN_NAME}.tmp"
 mv -f "bin/${BIN_NAME}.tmp" "bin/${BIN_NAME}"
 
 if [ "$TARGET_GOOS" = "$HOST_OS" ] || { is_termux && [ "$TARGET_GOOS" = "linux" ]; }; then
-  if ! "./bin/${BIN_NAME}" -check >/dev/null 2>&1; then
-    die "编译产物自检失败: ./bin/${BIN_NAME} -check 无法运行"
+  CHECK_OUT="$("./bin/${BIN_NAME}" -check 2>&1 || true)"
+  if [[ "$CHECK_OUT" != *'"mode":"ipc"'* ]]; then
+    die "编译产物自检失败: ./bin/${BIN_NAME} -check 输出异常: ${CHECK_OUT}"
   fi
 fi
 

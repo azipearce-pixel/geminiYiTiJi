@@ -294,7 +294,7 @@ async def _get_cookie_models(force: bool = False) -> dict[str, dict[str, Any]]:
         result: dict[str, dict[str, Any]] = {}
         try:
             from aistudio_api.infrastructure.account.account_store import AccountStore
-            from aistudio_api.infrastructure.account.cookie_parser import load_cookies_from_auth_file
+            from aistudio_api.infrastructure.account.credential_cache import load_cookies_from_auth_file
             from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
 
             store = AccountStore()

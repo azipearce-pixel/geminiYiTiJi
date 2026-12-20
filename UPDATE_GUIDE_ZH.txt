@@ -1,0 +1,26 @@
+GeminiYiTiJi Render 云反代 - 本次同步更新包
+
+本压缩包是完整源码，不是仅覆盖几个文件的增量补丁。
+
+更新到 GitHub：
+1. 先备份你当前的 GitHub 仓库，尤其是你自己额外修改过的文件。
+2. 解压本包，进入 geminiYiTiJi-main 文件夹。
+3. 用解压后的完整项目源码替换 GitHub 仓库中的项目源码，再提交并推送到原仓库。
+4. Render 如果连接了该 GitHub 仓库，会按原有自动部署设置拉取新代码。若未启用自动部署，请在 Render 手动触发 Deploy。
+
+重要：
+- 不要删除或重建 Render Web Service。
+- Render Dashboard 中原有的 Environment Variables 和 Secret Files 不包含在本压缩包里；替换代码不会主动修改这些部署端设置。
+- 请保留 AISTUDIO_WEB_PASSWORD、AISTUDIO_COOKIE*_FILE、GOOGLE_API_KEYS_FILE 等现有环境变量，以及对应 Secret Files。
+- 若你曾在本地仓库对 README、render.yaml、Dockerfile 或其他文件做过额外修改，请先备份再合并。
+- 本更新版以新版上游 defaults/config.yaml 为默认配置模板；Render 中 AISTUDIO_CONFIG_FILE 指向的数据目录配置不会由这个源码 ZIP 主动覆盖。
+
+主要定制功能：
+- Render Secret Files / 环境变量导入多组 Cookie。
+- Google Gemini 官方 API Key 多 Key 轮询与失败切换。
+- SillyTavern OpenAI 兼容接口及 pg-/ais- 模型来源前缀。
+- Gemini 3.1–4.0 聊天模型筛选。
+- /health 健康检查。
+- 旧版内联 thought 标记在流式和非流式响应中的兼容解析。
+
+详细变更记录见 RENDER_SYNC_NOTES.md。

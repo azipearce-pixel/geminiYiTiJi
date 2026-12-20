@@ -10,19 +10,21 @@ from typing import Any
 from aistudio_api.config import settings
 from aistudio_api.domain.errors import (
     AccountRestrictedError,
+    AccountVerificationRequiredError,
     AistudioError,
+    RegionNotSupportedError,
     SessionExpiredError,
     TransportError,
     is_account_restricted_payload,
+    is_account_verification_required_payload,
     is_login_redirect_payload,
+    is_region_restricted_payload,
 )
-from aistudio_api.infrastructure.account.cookie_parser import (
-    filter_minimal_cookies,
-    get_tier_header_value,
-)
+from aistudio_api.infrastructure.account.benefit_tier import get_tier_header_value
+from aistudio_api.infrastructure.account.cookie_codec import filter_minimal_cookies
 from aistudio_api.infrastructure.gateway.wire_types import (
     AistudioContent,
-    _normalize_standard_base64,
+    encode_wire_base64_str,
 )
 from aistudio_api.infrastructure.utils.logger import get_logger
 from aistudio_api.infrastructure.waa.daemon import (
@@ -48,7 +50,7 @@ def extract_content_digest(contents: list[AistudioContent]) -> tuple[str, str]:
             if part.file_id is not None:
                 hash_parts.append(str(part.file_id))
             elif part.inline_data is not None:
-                hash_parts.append(_normalize_standard_base64(str(part.inline_data[1])))
+                hash_parts.append(encode_wire_base64_str(str(part.inline_data[1])))
             elif (
                 part.function_call is not None
                 or part.function_response is not None
@@ -64,6 +66,28 @@ def extract_content_digest(contents: list[AistudioContent]) -> tuple[str, str]:
     prompt = " ".join(hash_parts)
     content_hash = hashlib.sha256(prompt.encode("utf-8", errors="replace")).hexdigest()
     return prompt, content_hash
+
+
+def extract_page_prompt(contents: list[AistudioContent]) -> str:
+    """Extract non-thought text parts from the final turn for WAA page state sync."""
+    if not contents:
+        return ""
+    last_turn = contents[-1]
+    return " ".join(
+        str(part.text)
+        for part in last_turn.parts
+        if (
+            not part.thought
+            and part.text
+            and part.inline_data is None
+            and part.file_id is None
+            and part.function_call is None
+            and part.function_response is None
+            and part.executable_code is None
+            and part.code_execution_result is None
+            and part.video_metadata is None
+        )
+    )
 
 
 class LocalIpcProofSigner:
@@ -91,6 +115,8 @@ class LocalIpcProofSigner:
         tier: str | None = None,
         model: str = "models/gemini-3.7-flash",
         prompt: str = "",
+        page_prompt: str | None = None,
+        digest: str | None = None,
         wire_contents: list[Any] | None = None,
         force_recreate: bool = False,
     ) -> str:
@@ -100,7 +126,7 @@ class LocalIpcProofSigner:
         if not cookie_header:
             raise ValueError("Cannot mint proof: cookies are empty")
 
-        g1_tier = get_tier_header_value(tier) or "TIER0"
+        g1_tier = get_tier_header_value(tier) or ""
         normalized_model = model if model.startswith("models/") else f"models/{model}"
 
         payload: dict[str, object] = {
@@ -112,6 +138,10 @@ class LocalIpcProofSigner:
         }
         if settings.proxy_url:
             payload["proxy"] = settings.proxy_url
+        if page_prompt is not None:
+            payload["pagePrompt"] = page_prompt
+        if digest:
+            payload["digest"] = digest
         if wire_contents is not None:
             payload["wireContents"] = wire_contents
         if force_recreate:
@@ -138,12 +168,19 @@ class LocalIpcProofSigner:
                         or is_login_redirect_payload(err_msg)
                     ):
                         raise SessionExpiredError(f"WAA 签名检测登录态失效: {err_msg}")
+                    if is_region_restricted_payload(err_msg):
+                        raise RegionNotSupportedError(
+                            f"当前出口节点地区不受 AI Studio 支持，请切换代理节点后重试: {err_msg}"
+                        )
+                    if is_account_verification_required_payload(err_msg):
+                        raise AccountVerificationRequiredError(
+                            f"AI Studio 账号需要身份验证: {err_msg}"
+                        )
                     if is_account_restricted_payload(err_msg):
                         raise AccountRestrictedError(
                             f"AI Studio 账号服务受限: {err_msg}"
                         )
                     raise TransportError(f"Local proof minting failed: {err_msg}")
-
                 proof = str(data["proof"])
                 raw_headers = data.get("headers")
                 if isinstance(raw_headers, dict):
@@ -160,7 +197,12 @@ class LocalIpcProofSigner:
                     elapsed_ms,
                 )
                 return proof
-            except (SessionExpiredError, AccountRestrictedError):
+            except (
+                SessionExpiredError,
+                AccountVerificationRequiredError,
+                AccountRestrictedError,
+                RegionNotSupportedError,
+            ):
                 raise
             except TransportError as exc:
                 # Only retry transient IPC pipe/startup failures, not WAA logical errors
@@ -244,7 +286,7 @@ class WaaSigner:
     ) -> str:
         """Compute content hash and generate fresh WAA proof token."""
         prompt, content_hash = extract_content_digest(contents)
-        wire_contents = [c.to_wire() for c in contents]
+        page_prompt = extract_page_prompt(contents)
         logger.debug(
             "计算请求摘要: hash=%s, prompt_len=%d, u/%s",
             content_hash[:8],
@@ -258,6 +300,7 @@ class WaaSigner:
             tier=tier,
             model=model,
             prompt=prompt,
-            wire_contents=wire_contents,
+            page_prompt=page_prompt,
+            digest=content_hash,
             force_recreate=force_recreate,
         )

@@ -3,9 +3,10 @@
 Lifecycle guarantees:
 1. Parent-child pipe binding: when Python exits or crashes, the OS closes the
    child's stdin write end, causing Go's stdin reader to hit EOF and exit.
-2. Linux kernel PR_SET_PDEATHSIG (SIGTERM) on fork/exec as an extra safeguard.
-3. Explicit graceful shutdown (`shutdown` RPC + stdin EOF + wait/terminate/kill)
+2. Explicit graceful shutdown (`shutdown` RPC + stdin EOF + wait/terminate/kill)
    and synchronous atexit fallback.
+3. No unsafe post-fork `preexec_fn` / `ctypes` calls (avoids Bionic linker
+   deadlocks and spurious SIGTERM on Android Termux / multi-threaded Python).
 """
 
 from __future__ import annotations
@@ -13,59 +14,39 @@ from __future__ import annotations
 import asyncio
 import atexit
 import contextlib
-import ctypes
+import errno
 import json
 import os
-import signal
 import subprocess
 import sys
+import tempfile
+from collections import deque
+from collections.abc import AsyncGenerator
 from pathlib import Path
 
 from aistudio_api.domain.errors import TransportError
 from aistudio_api.infrastructure.utils.logger import get_logger
 
+from .binary_staging import (
+    _NOEXEC_PATH_PREFIXES,
+    _diagnose_startup_failure,
+    _format_exit_status,
+    _is_fatal_stderr_line,
+    _is_likely_noexec_path,
+    _is_termux_env,
+    _missing_binary_message,
+    _repo_root,
+    _stage_executable_binary,
+    build_child_env,
+    build_signer_command,
+    is_signer_binary_ready,
+    resolve_state_dir,
+    signer_binary_path,
+)
+
 logger = get_logger("waa.daemon")
 
-_PR_SET_PDEATHSIG = 1
 _MAX_IPC_LINE_BYTES = 64 * 1024 * 1024
-
-
-def _repo_root() -> Path:
-    """Repository root directory (4 levels above this module)."""
-    return Path(__file__).resolve().parents[4]
-
-
-def signer_binary_path(root_dir: Path | None = None) -> Path:
-    """Return expected path to the compiled local waa-signer binary."""
-    bin_name = "waa-signer.exe" if sys.platform == "win32" else "waa-signer"
-    return (root_dir or _repo_root()) / "waa-signer" / "bin" / bin_name
-
-
-def is_signer_binary_ready(root_dir: Path | None = None) -> bool:
-    """Check whether the local waa-signer binary exists and is executable."""
-    bin_path = signer_binary_path(root_dir)
-    return bin_path.is_file() and (
-        sys.platform == "win32" or os.access(bin_path, os.X_OK)
-    )
-
-
-def _missing_binary_message(bin_path: Path) -> str:
-    install_cmd = ".\\install.bat" if sys.platform == "win32" else "bash install.sh"
-    return (
-        f"未检测到本地 WAA 签名器二进制文件: {bin_path}。"
-        f"请先运行一键安装编译脚本: {install_cmd}"
-    )
-
-
-def _set_parent_death_signal() -> None:
-    """Linux kernel-level hook: child process receives SIGTERM if parent dies."""
-    if sys.platform != "linux":
-        return
-    try:
-        libc = ctypes.CDLL(None)
-        libc.prctl(_PR_SET_PDEATHSIG, signal.SIGTERM)
-    except Exception:
-        pass
 
 
 class LocalSignerProcess:
@@ -79,9 +60,11 @@ class LocalSignerProcess:
         self._write_lock: asyncio.Lock | None = None
         self._next_id = 0
         self._pending: dict[int, asyncio.Future[dict[str, object]]] = {}
+        self._streams: dict[int, asyncio.Queue[dict[str, object]]] = {}
         self._ready_future: asyncio.Future[dict[str, object]] | None = None
         self._stdout_task: asyncio.Task[None] | None = None
         self._stderr_task: asyncio.Task[None] | None = None
+        self._stderr_tail: deque[str] = deque(maxlen=30)
 
     def _resolve_binary(self) -> Path:
         return self._binary_path or signer_binary_path()
@@ -98,26 +81,15 @@ class LocalSignerProcess:
     def is_running(self) -> bool:
         return self._proc is not None and self._proc.returncode is None
 
+    def _resolve_state_dir(self) -> Path:
+        return resolve_state_dir(_repo_root())
+
     def _build_command(self, bin_path: Path) -> list[str]:
-        root_dir = _repo_root()
-        state_dir = root_dir / "data" / "waa_workers"
-        state_dir.mkdir(parents=True, exist_ok=True)
-        cmd = [str(bin_path), "-state-dir", str(state_dir)]
-        proxy = (
-            os.getenv("AISTUDIO_PROXY")
-            or os.getenv("HTTPS_PROXY")
-            or os.getenv("https_proxy")
-            or ""
-        ).strip()
-        if proxy:
-            cmd.extend(["-proxy", proxy])
-        timezone = os.getenv("AISTUDIO_TIMEZONE", "").strip()
-        if timezone:
-            cmd.extend(["-timezone", timezone])
-        locale = (os.getenv("AISTUDIO_LOCALE") or os.getenv("WAA_LOCALE") or "").strip()
-        if locale:
-            cmd.extend(["-locale", locale])
-        return cmd
+        return build_signer_command(bin_path, self._resolve_state_dir())
+
+    @staticmethod
+    def _build_child_env() -> dict[str, str]:
+        return build_child_env()
 
     async def ensure_started(self) -> None:
         """Start the local waa-signer IPC child process if not already running."""
@@ -128,39 +100,37 @@ class LocalSignerProcess:
                 return
 
             bin_path = self._resolve_binary()
-            if not (
-                bin_path.is_file()
-                and (sys.platform == "win32" or os.access(bin_path, os.X_OK))
-            ):
+            if not bin_path.is_file():
                 raise TransportError(_missing_binary_message(bin_path))
-
-            cmd = self._build_command(bin_path)
-            child_env = os.environ.copy()
+            exec_path = bin_path
             if sys.platform != "win32":
-                if not child_env.get("SSL_CERT_FILE"):
-                    prefix = child_env.get("PREFIX", "").strip()
-                    for cert_cand in (
-                        Path(prefix) / "etc" / "tls" / "cert.pem" if prefix else None,
-                        Path("/data/data/com.termux/files/usr/etc/tls/cert.pem"),
-                    ):
-                        if cert_cand is not None and cert_cand.is_file():
-                            child_env["SSL_CERT_FILE"] = str(cert_cand)
-                            break
-                if not child_env.get("SSL_CERT_DIR"):
-                    prefix = child_env.get("PREFIX", "").strip()
-                    for dir_cand in (
-                        Path(prefix) / "etc" / "tls" / "certs" if prefix else None,
-                        Path("/data/data/com.termux/files/usr/etc/tls/certs"),
-                        Path("/system/etc/security/cacerts"),
-                    ):
-                        if dir_cand is not None and dir_cand.is_dir():
-                            child_env["SSL_CERT_DIR"] = str(dir_cand)
-                            break
+                if not os.access(exec_path, os.X_OK):
+                    with contextlib.suppress(OSError):
+                        exec_path.chmod(0o755)
+                if _is_likely_noexec_path(exec_path) or not os.access(
+                    exec_path, os.X_OK
+                ):
+                    staged = _stage_executable_binary(exec_path)
+                    if staged != exec_path:
+                        logger.warning(
+                            "检测到签名器位于受限路径 %s，已自动暂存至可执行目录: %s",
+                            exec_path,
+                            staged,
+                        )
+                        exec_path = staged
+                if not os.access(exec_path, os.X_OK):
+                    raise TransportError(_missing_binary_message(bin_path))
+
+            cmd = self._build_command(exec_path)
+            child_env = self._build_child_env()
+            cwd_dir = bin_path.parent.parent
+            if not cwd_dir.is_dir():
+                cwd_dir = Path(tempfile.gettempdir())
             popen_kwargs: dict[str, object] = {
                 "stdin": asyncio.subprocess.PIPE,
                 "stdout": asyncio.subprocess.PIPE,
                 "stderr": asyncio.subprocess.PIPE,
-                "cwd": str(bin_path.parent.parent),
+                "cwd": str(cwd_dir),
                 "env": child_env,
                 "limit": _MAX_IPC_LINE_BYTES,
             }
@@ -169,13 +139,41 @@ class LocalSignerProcess:
                     subprocess.CREATE_NEW_PROCESS_GROUP
                     | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
                 )
-            else:
-                popen_kwargs["preexec_fn"] = _set_parent_death_signal
 
-            logger.info("启动本地 WAA IPC 签名进程: %s", bin_path)
+            logger.info("启动本地 WAA IPC 签名进程: %s", exec_path)
             self._ready_future = loop.create_future()
             self._pending.clear()
-            self._proc = await asyncio.create_subprocess_exec(*cmd, **popen_kwargs)  # type: ignore[arg-type]
+            self._streams.clear()
+            self._stderr_tail.clear()
+            try:
+                self._proc = await asyncio.create_subprocess_exec(*cmd, **popen_kwargs)  # type: ignore[arg-type]
+            except OSError as exc:
+                if (
+                    sys.platform != "win32"
+                    and exc.errno == errno.EACCES
+                    and exec_path == bin_path
+                ):
+                    staged = _stage_executable_binary(bin_path)
+                    if staged != bin_path:
+                        logger.warning(
+                            "直接执行 %s 返回 EACCES，已自动暂存至 %s 重试",
+                            bin_path,
+                            staged,
+                        )
+                        cmd[0] = str(staged)
+                        self._proc = await asyncio.create_subprocess_exec(
+                            *cmd,
+                            **popen_kwargs,  # type: ignore[arg-type]
+                        )
+                    else:
+                        raise TransportError(
+                            _diagnose_startup_failure(str(exc), None, [])
+                        ) from exc
+                else:
+                    raise TransportError(
+                        _diagnose_startup_failure(str(exc), None, [])
+                    ) from exc
+
             self._stdout_task = asyncio.create_task(self._read_stdout_loop())
             self._stderr_task = asyncio.create_task(self._read_stderr_loop())
 
@@ -184,11 +182,26 @@ class LocalSignerProcess:
                 logger.info(
                     "本地 WAA IPC 签名进程已就绪 (PID=%d, engine=%s)",
                     self._proc.pid,
-                    ready.get("engine", "spidermonkey-152"),
+                    ready.get("engine", "spidermonkey-159"),
                 )
             except Exception as exc:
+                proc = self._proc
+                returncode: int | None = None
+                if proc is not None:
+                    with contextlib.suppress(TimeoutError, Exception):
+                        returncode = await asyncio.wait_for(proc.wait(), timeout=0.5)
+                if self._stderr_task is not None and not self._stderr_task.done():
+                    with contextlib.suppress(TimeoutError, BaseException):
+                        await asyncio.wait_for(
+                            asyncio.shield(self._stderr_task), timeout=0.3
+                        )
+                stderr_snapshot = list(self._stderr_tail)
                 await self.stop()
-                raise TransportError(f"本地 WAA 签名进程启动失败: {exc}") from exc
+                diag_msg = _diagnose_startup_failure(
+                    str(exc), returncode, stderr_snapshot
+                )
+                logger.error("%s", diag_msg)
+                raise TransportError(diag_msg) from exc
 
     async def _read_stdout_loop(self) -> None:
         proc = self._proc
@@ -220,6 +233,12 @@ class LocalSignerProcess:
 
                 raw_id = msg.get("id")
                 if isinstance(raw_id, int):
+                    stream_q = self._streams.get(raw_id)
+                    if stream_q is not None:
+                        stream_q.put_nowait(msg)
+                        if msg.get("event") in ("done", "error"):
+                            self._streams.pop(raw_id, None)
+                        continue
                     fut = self._pending.pop(raw_id, None)
                     if fut is not None and not fut.done():
                         fut.set_result(msg)
@@ -236,6 +255,12 @@ class LocalSignerProcess:
                 if not fut.done():
                     fut.set_exception(TransportError(close_reason))
             self._pending.clear()
+            for stream_q in list(self._streams.values()):
+                with contextlib.suppress(Exception):
+                    stream_q.put_nowait(
+                        {"event": "error", "ok": False, "error": close_reason}
+                    )
+            self._streams.clear()
 
     async def _read_stderr_loop(self) -> None:
         proc = self._proc
@@ -249,7 +274,8 @@ class LocalSignerProcess:
                 text = line.decode("utf-8", errors="replace").rstrip()
                 if not text:
                     continue
-                if "level=ERROR" in text:
+                self._stderr_tail.append(text)
+                if _is_fatal_stderr_line(text):
                     logger.error("[waa-signer] %s", text)
                 elif "level=WARN" in text:
                     logger.warning("[waa-signer] %s", text)
@@ -306,6 +332,80 @@ class LocalSignerProcess:
             self._pending.pop(req_id, None)
             raise
 
+    async def _send_cancel(self, target_id: int) -> None:
+        proc = self._proc
+        if (
+            proc is None
+            or proc.stdin is None
+            or proc.returncode is not None
+            or self._write_lock is None
+        ):
+            return
+        self._next_id += 1
+        cancel_id = self._next_id
+        payload = {
+            "id": cancel_id,
+            "method": "rpc.cancel",
+            "params": {"targetId": target_id},
+        }
+        encoded = (json.dumps(payload, separators=(",", ":")) + "\n").encode(
+            "utf-8", errors="replace"
+        )
+        with contextlib.suppress(Exception):
+            async with self._write_lock:
+                proc.stdin.write(encoded)
+                await proc.stdin.drain()
+
+    async def stream_request(
+        self,
+        method: str,
+        params: dict[str, object] | None = None,
+        *,
+        timeout: float = 900.0,
+    ) -> AsyncGenerator[dict[str, object], None]:
+        """Send a streaming IPC request and yield correlated events until done/error."""
+        await self.ensure_started()
+        self._ensure_loop_primitives()
+        proc = self._proc
+        if proc is None or proc.stdin is None or proc.returncode is not None:
+            raise TransportError("本地 WAA 签名进程不可用")
+
+        assert self._write_lock is not None
+        self._next_id += 1
+        req_id = self._next_id
+        queue: asyncio.Queue[dict[str, object]] = asyncio.Queue()
+        self._streams[req_id] = queue
+
+        payload: dict[str, object] = {"id": req_id, "method": method}
+        if params is not None:
+            payload["params"] = params
+        encoded = (json.dumps(payload, separators=(",", ":")) + "\n").encode(
+            "utf-8", errors="replace"
+        )
+
+        finished = False
+        try:
+            async with self._write_lock:
+                proc.stdin.write(encoded)
+                await proc.stdin.drain()
+            while True:
+                msg = await asyncio.wait_for(queue.get(), timeout=timeout)
+                ev = str(msg.get("event") or "")
+                if ev in ("done", "error") or (not ev and "ok" in msg):
+                    finished = True
+                yield msg
+                if finished:
+                    break
+        except TimeoutError as exc:
+            raise TransportError(f"waa-signer IPC 流式请求超时 ({method})") from exc
+        except (BrokenPipeError, ConnectionResetError, OSError) as exc:
+            await self.stop()
+            raise TransportError(f"waa-signer IPC 管道中断: {exc}") from exc
+        finally:
+            self._streams.pop(req_id, None)
+            if not finished:
+                await self._send_cancel(req_id)
+
     async def health(self, *, timeout: float = 5.0) -> dict[str, object]:
         """Query local IPC signer health and active worker count."""
         return await self.request("health", timeout=timeout)
@@ -352,6 +452,7 @@ class LocalSignerProcess:
             if not fut.done():
                 fut.cancel()
         self._pending.clear()
+        self._streams.clear()
 
     def stop_sync(self) -> None:
         """Best-effort synchronous cleanup for interpreter exit (atexit)."""
@@ -401,3 +502,21 @@ def _atexit_cleanup() -> None:
 
 
 atexit.register(_atexit_cleanup)
+
+__all__ = [
+    "_NOEXEC_PATH_PREFIXES",
+    "LocalSignerProcess",
+    "_diagnose_startup_failure",
+    "_format_exit_status",
+    "_is_fatal_stderr_line",
+    "_is_likely_noexec_path",
+    "_is_termux_env",
+    "_missing_binary_message",
+    "_repo_root",
+    "_stage_executable_binary",
+    "ensure_signer_ready",
+    "get_signer_process",
+    "is_signer_binary_ready",
+    "signer_binary_path",
+    "stop_signer_daemon",
+]

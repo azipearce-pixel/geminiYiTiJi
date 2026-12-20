@@ -42,11 +42,15 @@ async def test_get_single_model_returns_model_object(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_v1_models_endpoint_is_removed(monkeypatch):
+async def test_v1_models_returns_openai_format_for_sillytavern(monkeypatch):
+    """The Render fork reserves /v1/models for the OpenAI-compatible ST route."""
     monkeypatch.setattr(settings, "api_keys", frozenset())
     async with _build_client() as client:
         response = await client.get("/v1/models")
-        assert response.status_code == 404
+        assert response.status_code == 200
+        data = response.json()
+        assert data["object"] == "list"
+        assert isinstance(data["data"], list)
 
 
 @pytest.mark.asyncio
@@ -113,8 +117,12 @@ async def test_model_discovery_falls_back_to_auth_file_cookies(tmp_path, monkeyp
         }
     ]
     service._fetch_via_http = AsyncMock(return_value=fake_http_models)
+    service._fetch_quota_models_via_http = AsyncMock(return_value={})
 
-    models = await service.get_models(session=mock_session, force_refresh=True)
+    try:
+        models = await service.get_models(session=mock_session, force_refresh=True)
+    finally:
+        await service.close()
     assert models == fake_http_models
     assert service._fetch_via_http.called
     call_cookies, call_auth_user = service._fetch_via_http.call_args[0]
