@@ -24,7 +24,23 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY waa-signer/ waa-signer/
 WORKDIR /build/waa-signer
-RUN chmod +x build.sh && ./build.sh
+# Remove legacy waa-signer files left behind when the repository was updated by
+# overwriting files in GitHub. The current upstream signer replaced these files;
+# leaving them in the build context makes Go compile obsolete imports.
+RUN rm -f \
+    internal/aistudio/runtime_go.go \
+    internal/aistudio/transport_http3.go \
+    internal/aistudio/transport_http3_conn.go \
+    internal/aistudio/transport_http3_stream.go \
+    internal/aistudio/transport_qpack.go \
+    internal/aistudio/transport_quic.go \
+    internal/camoufoxnative/fingerprint.go \
+    internal/waa/firefox152.json.gz \
+    internal/waa/mozjs/mozjs.cpp \
+    internal/waa/mozjs/mozjs.go \
+    internal/waa/runtime.go \
+    && chmod +x build.sh \
+    && ./build.sh
 
 # Stage 2: Runtime Python environment
 # Use Debian 12 (bookworm) explicitly so package names stay stable.
